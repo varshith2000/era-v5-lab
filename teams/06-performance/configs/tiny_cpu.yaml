@@ -2,7 +2,7 @@
 inherit: base.yaml
 run: {device: cpu, dtype: fp32, batch_size: 2}
 data:
-        source: fineweb10b    # fineweb10b (raw FineWeb retokenized with BrahmicTokenizer-131K) | synthetic
+        source: fineweb10b    # fineweb10b (raw FineWeb retokenized with BrahmicTokenizer-131K) | synthetic | mixture
         dir: ~/.cache/era-perf/fineweb-brahmic131k
         tokenizer_path: null # null: pinned GitHub download; or source checkout/tokenizer.json
 

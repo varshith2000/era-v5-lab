@@ -669,6 +669,55 @@ def test_run_json_has_mean_and_std_for_the_step(tmp_path):
     assert step["mean"] > 0 and step["std"] >= 0 and step["median"] > 0
 
 
+# ------------------------------------------------------------------------------ scored tokens (padding)
+
+def test_compute_metrics_padding_does_not_inflate_mfu():
+    """MFU / HFU count scored target positions only: a batch whose padding half is unmasked reads half the
+    positions-based MFU (the before/after pair of one shape, kept in positions_mfu / positions_hfu)."""
+    s = bench.build(tiny_cfg(), torch.device("cpu"))
+    positions = s.loader.B * s.loader.T
+    full = bench.compute_metrics(s, 10.0, 100.0)
+    half = bench.compute_metrics(s, 10.0, 100.0, scored_tokens_per_step=positions / 2)
+    # no mask: every number is what a positions-based count gives (backward compatible)
+    assert full["scored_tokens_per_step"] == positions and full["scored_fraction"] == 1.0
+    assert full["mfu"] == pytest.approx(full["positions_mfu"])
+    assert full["hfu"] == pytest.approx(full["positions_hfu"])
+    assert full["model_tflops_per_s"] == pytest.approx(full["positions_model_tflops_per_s"])
+    assert full["scored_tokens_per_s"] == pytest.approx(full["tokens_per_s"])
+    # half the positions are padding: the scored rates and MFU halve, the positions-based numbers do not move
+    assert half["scored_fraction"] == pytest.approx(0.5)
+    assert half["scored_tokens_per_s"] == pytest.approx(full["tokens_per_s"] / 2)
+    assert half["mfu"] == pytest.approx(full["mfu"] / 2)
+    assert half["positions_mfu"] == pytest.approx(full["mfu"])
+    assert half["tokens_per_s"] == pytest.approx(full["tokens_per_s"])   # Gate-4 key stays positions-based
+    assert half["positions_model_tflops_per_s"] == pytest.approx(full["positions_model_tflops_per_s"])
+
+
+def test_compute_metrics_spreads_optimizer_flops_over_scored_tokens():
+    """With padding, the same optimizer FLOPs serve fewer scored tokens: the per-token hardware FLOPs rise
+    (Muon Newton-Schulz is a per-step cost), while the model FLOPs per token stay per position."""
+    s = bench.build(tiny_cfg(), torch.device("cpu"))
+    positions = s.loader.B * s.loader.T
+    full = bench.compute_metrics(s, 10.0, 100.0)
+    half = bench.compute_metrics(s, 10.0, 100.0, scored_tokens_per_step=positions / 2)
+    assert full["model_flops_per_token"] == pytest.approx(half["model_flops_per_token"])
+    if full["hw_flops_per_token"] > full["model_flops_per_token"]:
+        assert half["hw_flops_per_token"] > full["hw_flops_per_token"]
+
+
+def test_main_synthetic_run_scores_every_position(first_run):
+    """A sampled-window source (synthetic / fineweb10b) has no mask: the run records one scored token per
+    position, and the scored MFU equals the positions-based one."""
+    run = first_run["run"]
+    m = run["metrics"]
+    assert m["scored_tokens_per_step"] == m["tokens_per_step"]
+    assert m["scored_fraction"] == 1.0
+    assert m["scored_tokens_per_s"] == pytest.approx(m["tokens_per_s"])
+    assert m["mfu"] == m["positions_mfu"] and m["hfu"] == m["positions_hfu"]
+    assert run["clean"]["scored_tokens_per_step"]["mean"] == pytest.approx(m["tokens_per_step"])
+    assert m["mfu_token_basis"] == "scored"
+
+
 # ------------------------------------------------------------------------------ slowest parts and their traces
 
 def test_trace_with_layer_writes_one_small_trace_per_slowest_part(tmp_path):

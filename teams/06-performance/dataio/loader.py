@@ -27,12 +27,17 @@ def open_shard(path: Path) -> np.memmap:
 class Loader:
     """next_batch() -> (x, y) on the device. With prefetch=True, prefetch() samples, checks and pins the next
     batch ahead of time (call it while the GPU is busy, e.g. right after backward is queued); next_batch() then
-    only issues the non-blocking copy. The batches are the same with and without prefetch (same RNG order)."""
+    only issues the non-blocking copy. The batches are the same with and without prefetch (same RNG order).
+
+    Every position of every batch is scored (there is no loss mask), so next_batch() also records
+    ``last_scored_tokens`` = B * T. perfkit.bench reads it for the scored-token metrics; the mixture
+    adapter (dataio/mixture/bench_adapter.py) reports the unmasked count of its packed rows instead."""
 
     def __init__(self, source, batch_size, block_size, device, data_dir=None, vocab_size=VOCAB_SIZE, seed=0,
                  split="train", tokenizer_path=None, prefetch=False):
         self.B, self.T = batch_size, block_size
         self.prefetch_enabled, self._next = prefetch, None
+        self.last_scored_tokens = None                     # set by next_batch(); positions of the last batch
         self.source, self.device, self.vocab_size = source, torch.device(device), vocab_size
         self.pin = self.device.type == "cuda"
         self.rng = np.random.default_rng(seed)
@@ -67,6 +72,7 @@ class Loader:
         """(x, y) [B, T] on the device; y is x shifted by one token."""
         buf, self._next = (self._next if self._next is not None else self._host_batch()), None
         buf = buf.to(self.device, non_blocking=True)
+        self.last_scored_tokens = self.B * self.T          # no mask: every position is scored
         return buf[:, :-1].contiguous(), buf[:, 1:].contiguous()
 
     def _host_batch(self):

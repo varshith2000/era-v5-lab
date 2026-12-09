@@ -143,6 +143,8 @@ def _test_needs(item):
             return [("model.ce_impl", "triton_cce")]
         return [("model.ce_impl", "fused" if fn.startswith("test_fused") else "chunked")]
     if file == "test_optimizer.py":
+        if fn.startswith("test_newton_schulz"):
+            return []          # direct fp64 output check of the shared NS function: config-independent
         if "polar" in fn:
             return [("optim.name", "polar_muon_adamw")]
         if "pure_adamw" in fn:

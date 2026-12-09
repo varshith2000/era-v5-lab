@@ -15,7 +15,7 @@ model_flops_per_token = 6 * N_active + 12 * L * d * T
 hw_flops_per_token    = model_flops_per_token
                       + 2 forwards of the stack when reversible (invert + recompute)
                       + 2 * head again when ce_impl=chunked or triton_cce (they recompute the head)
-                      + optimizer FLOPs per step (Muon Newton-Schulz) / tokens per step
+                      + optimizer FLOPs per step (Muon Newton-Schulz) / scored targets per step
 ```
 
 - `head` = the LM head's parameters, plus the MTP head's when `model.mtp=true`. With MTP on, `N_active` also
@@ -41,12 +41,18 @@ with no `mfu_method` counts as `g6-v1`.
 ## 2. MFU and HFU
 
 ```text
-model_tflops_per_s = tokens_per_s * model_flops_per_token / 1e12
+model_tflops_per_s = scored_tokens_per_s * model_flops_per_token / 1e12
 MFU                = model_tflops_per_s / peak_tflops
-HFU                = tokens_per_s * hw_flops_per_token / 1e12 / peak_tflops
+HFU                = scored_tokens_per_s * hw_flops_per_token / 1e12 / peak_tflops
 ```
 
 - **MFU** counts the model's FLOPs; **HFU** counts what the hardware actually computes (MFU plus the extra work above).
+- Both use **scored** target positions (`metrics.mfu_token_basis: "scored"`): the padding of a packed batch
+  (`data.source=mixture`) does not inflate them, and the optimizer FLOPs are spread over the scored tokens of
+  the step. With no mask (`fineweb10b` / `synthetic`) scored equals positions, so every number is what it was
+  before the scored fix. The optimizer-FLOPs term of `hw_flops_per_token` is per **scored** token as well.
+- `positions_mfu`, `positions_hfu` and `positions_model_tflops_per_s` keep the positions-based values of the
+  same run and shape: the before / after pair of the padding fix, read off one run JSON.
 - Both divide by the **dense** vendor peak for the dtype the run used (`metrics.peak_tflops`).
 - `metrics.mfu` and `metrics.hfu` are **per GPU**: the tokens/s and the peak are for the one GPU the benchmark process uses. They are not
   node-wide or whole-run totals; G8 can combine per-GPU values from separate processes where that makes sense.
@@ -112,9 +118,14 @@ MFU_run = global_tokens_per_s * model_flops_per_token / (sum of participating pe
 ### Fields in `run["metrics"]`
 
 `mfu`, `hfu`, `model_tflops_per_s`, `model_flops_per_token`, `hw_flops_per_token`, `params_total`,
-`params_active`, `peak_tflops`, `mfu_method`, `mfu_scope`, and one reason field per metric: `mfu_unavailable_reason`,
-`hfu_unavailable_reason`. A `run` scope value also has `global_tokens_per_s` and `participants` (`world_size`,
-`peak_tflops_sum`, `devices`, optional `topology`).
+`params_active`, `peak_tflops`, `mfu_method`, `mfu_scope`, `mfu_token_basis` (`"scored"`), the before/after
+pair `positions_mfu` / `positions_hfu` / `positions_model_tflops_per_s`, and one reason field per metric:
+`mfu_unavailable_reason`, `hfu_unavailable_reason`. A `run` scope value also has `global_tokens_per_s` and
+`participants` (`world_size`, `peak_tflops_sum`, `devices`, optional `topology`).
+
+With `data.source=mixture` the scored counts come from the batch itself (`clean.scored_tokens_per_step`,
+`clean.scored_bytes_per_step`: min / median / ... over the clean steps); a sampled-window source scores every
+position, so its `scored_fraction` is 1.0.
 
 ### When MFU or HFU is missing
 
@@ -168,10 +179,13 @@ Bench also records three Lab-5 rates (same clean median step time). Headline cla
 |---|---|
 | `positions_per_s` | `(batch × sequence)` / step time (= `tokens_per_s` today) |
 | `scored_tokens_per_s` | unmasked target positions / step time (equals positions/s when there is no document mask) |
-| `bytes_per_s` | sum of UTF-8 byte lengths of scored tokens / step time (from `Loader.token_bytes` lengths; exact batch sum when passed in, else mean vocab length × scored tokens) |
+| `bytes_per_s` | sum of UTF-8 byte lengths of scored tokens / step time (exact batch sum from the mixture loader's `byte_lengths` field; else mean vocab length × scored tokens from `Loader.token_bytes`) |
 
 `throughput_rates(step_ms, positions_per_step=..., scored_tokens_per_step=..., scored_bytes_per_step=...)` in
-`perfkit/bench.py` is the pure formula; `compute_metrics` calls it.
+`perfkit/bench.py` is the pure formula; `compute_metrics` calls it. The per-step scored counts behind the
+means live in `clean.scored_tokens_per_step` / `clean.scored_bytes_per_step` (stats over the clean steps);
+with `data.source=mixture` the data region times `MixtureLoader.next()` and its host time is reported
+separately (`clean.data_ms`, `layer.data_host_ms`, the JSONL `step_timing.data_ms`).
 
 ## 5. Peak memory
 
@@ -294,9 +308,11 @@ written yet.
 | Test file | Checks |
 |---|---|
 | `correctness/test_metrics.py` | FLOPs-per-token formulas, MFU / HFU conversion, peak lookups for known and unknown GPUs and dtypes (bf16, fp16, fp32, fp8, fp4 for every listed test GPU) |
-| `correctness/test_optimizer.py` | the Newton-Schulz FLOP count, including that AdamW-only parameters add nothing |
+| `correctness/test_optimizer.py` | the Newton-Schulz FLOP count, including that AdamW-only parameters add nothing; the direct fp64 output check of the NS iteration (Gram-RMS, the SVD factor `U V^T`) |
 | `correctness/test_report.py` | the 5% gate and the Markdown output |
 | `correctness/test_mfu_method.py` | hand-counted FLOP ledgers, the PyTorch FLOP counter as an independent check, `g6-v1` vs `g6-v2`, `mfu_run`, RoPE, the worked examples in this file |
+| `correctness/test_bench.py` | scored-token metrics: padding does not inflate MFU / HFU, `tokens_per_s` stays positions-based |
+| `correctness/test_bench_mixture.py` | `data.source=mixture` end to end: the production loader in the timed data region, its host time reported separately, padding counted out of MFU, the document mask |
 
 ```bash
 python -m pytest correctness/test_metrics.py correctness/test_optimizer.py correctness/test_report.py -q

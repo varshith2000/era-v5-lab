@@ -14,7 +14,7 @@ from dataio.tokenizer import BrahmicTokenizer
 from models.config import ModelConfig
 from models.gpt import GPT
 from models.ke1 import KroneckerEmbedding
-from models.optim import (Muon, MuonAdamW, Optimizers, build_optimizer,
+from models.optim import (Muon, MuonAdamW, NS_COEFFS, Optimizers, build_optimizer,
                           zeropower_via_newtonschulz5, zeropower_via_newtonschulz5_batched)
 
 
@@ -234,6 +234,88 @@ def test_batched_newton_schulz_matches_per_matrix_reference(shape):
     actual = zeropower_via_newtonschulz5_batched(batch, steps=5)
     assert actual.shape == batch.shape
     torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+
+# ---- direct Newton-Schulz output check (fp64 Gram-RMS and the SVD factor) -----------------------------------
+# The tests above only ever compare the NS implementation against itself (loop vs batched, or a reference that
+# repeats the same iteration). These check the output directly, in fp64, against what the docstring claims it is.
+
+def _gram_rms_fp64(X: torch.Tensor) -> float:
+    """RMS of X's Gram matrix against the identity, computed in float64 (k = min(rows, cols): the side the
+    iteration orthogonalises)."""
+    Xd = X.detach().to(torch.float64)
+    G = Xd @ Xd.T if Xd.shape[0] <= Xd.shape[1] else Xd.T @ Xd
+    return (G - torch.eye(G.shape[0], dtype=torch.float64)).pow(2).mean().sqrt().item()
+
+
+def _svd_factor_cosine(out: torch.Tensor, G: torch.Tensor) -> float:
+    """Cosine between the NS output and the true orthogonal factor U V^T of G's SVD (fp64)."""
+    o = out.detach().to(torch.float64)
+    U, S, Vh = torch.linalg.svd(G.to(torch.float64), full_matrices=False)
+    ref = U @ Vh
+    return float((ref * o).sum() / (ref.norm() * o.norm()))
+
+
+# Measured on CPU (the iteration runs in bf16): Gram-RMS 3.3e-2..9.2e-2 over these shapes, loop and batched;
+# the singular values of the output stay in [0.68, 1.13]; cosine with U V^T 0.982..0.986. An fp64 iteration of
+# the same coefficients reaches the same Gram-RMS floor (4.3e-2..7.0e-2): the residual is the 5-step NS5
+# truncation itself, not bf16 rounding. The bounds below hold all of that with margin; a broken coefficient,
+# a missing iteration or a transposed Gram would sit far outside them.
+_GRAM_RMS_BOUND = 0.12
+_SVD_COSINE_BOUND = 0.95
+
+
+@pytest.mark.parametrize("shape", [(16, 32), (32, 16), (16, 16), (64, 128)])
+def test_newton_schulz_output_gram_rms_and_svd_factor(shape):
+    """NS5's output is what the docstring says: the Gram matrix of the orthogonalised side is the identity
+    within a measured bound, every singular value is near 1, and the output points at the true U V^T of the
+    input's SVD (direct fp64 check, not loop-vs-batched)."""
+    torch.manual_seed(2024)
+    G = torch.randn(shape)
+    x0 = G / (G.norm() + 1e-7)                      # what the iteration starts from
+    out = zeropower_via_newtonschulz5(G, steps=5)
+    assert out.shape == shape
+    rms_in, rms_out = _gram_rms_fp64(x0), _gram_rms_fp64(out)
+    assert rms_out < _GRAM_RMS_BOUND, f"Gram-RMS {rms_out:.3e}"
+    assert rms_out < rms_in, "NS5 must orthogonalise, not just normalise"
+    sv = torch.linalg.svdvals(out.to(torch.float64))
+    assert 0.5 < sv.min().item() and sv.max().item() < 1.5, f"singular values {sv.tolist()}"
+    assert _svd_factor_cosine(out, G) > _SVD_COSINE_BOUND
+
+
+@pytest.mark.parametrize("shape", [(16, 32), (32, 16), (16, 16)])
+def test_newton_schulz_batched_output_gram_rms(shape):
+    """The same direct output check on the batched path: every matrix of the stack is orthogonalised
+    independently to the same quality as the loop."""
+    torch.manual_seed(2025)
+    batch = torch.randn(3, *shape)
+    out = zeropower_via_newtonschulz5_batched(batch, steps=5)
+    assert out.shape == batch.shape
+    for i in range(batch.shape[0]):
+        rms = _gram_rms_fp64(out[i])
+        assert rms < _GRAM_RMS_BOUND, f"matrix {i}: Gram-RMS {rms:.3e}"
+        assert _svd_factor_cosine(out[i], batch[i]) > _SVD_COSINE_BOUND
+
+
+def test_newton_schulz_residual_is_the_five_step_truncation_not_rounding():
+    """The same NS5 coefficients iterated in fp64 land on the same Gram-RMS floor as the production output:
+    the residual is the truncation at 5 steps, so fp64 is no better. This pins the coefficient math
+    independently of the production dtype path (CPU always iterates in bf16, CUDA with native bf16 too)."""
+    torch.manual_seed(7)
+    shape = (32, 64)
+    x = torch.randn(shape, dtype=torch.float64)
+    x = x / (x.norm() + 1e-7)
+    a, b, c = NS_COEFFS
+    for _ in range(5):
+        A = x @ x.T
+        x = a * x + (b * A + c * (A @ A)) @ x
+    rms_fp64 = _gram_rms_fp64(x)
+    assert rms_fp64 < _GRAM_RMS_BOUND, f"fp64 Gram-RMS {rms_fp64:.3e}"
+    out = zeropower_via_newtonschulz5(torch.randn(shape), steps=5)      # production dtype path
+    rms_prod = _gram_rms_fp64(out)
+    assert abs(rms_prod - rms_fp64) < 0.05, (
+        f"production Gram-RMS {rms_prod:.3e} vs the fp64 reference iteration {rms_fp64:.3e}: the residual must "
+        "be the 5-step truncation, not dtype rounding")
 
 
 def test_optimizer_flops_counts_newton_schulz_for_muon_matrices_only():

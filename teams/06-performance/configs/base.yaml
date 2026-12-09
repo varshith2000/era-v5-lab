@@ -11,11 +11,15 @@ run:
   grad_clip: 1.0
 
 data:
-  source: fineweb10b    # fineweb10b (raw FineWeb retokenized with BrahmicTokenizer-131K) | synthetic
+  source: fineweb10b    # fineweb10b (raw FineWeb retokenized with BrahmicTokenizer-131K) | synthetic | mixture
+                        # mixture: the production loader (dataio.mixture), timed inside the step (data.mixture_config)
   dir: ~/.cache/era-perf/fineweb-brahmic131k
+  mixture_config: null # data.source=mixture only: the MixtureLoader's YAML (seed, shards, stages, weights, packing);
+                        # the stages give rows x seq_len (run.batch_size is unused, model.block_size must equal seq_len)
   tokenizer_path: null # null: pinned GitHub download; or source checkout/tokenizer.json
   prefetch: true        # true: the next batch is sampled, checked and pinned after backward is queued (off the
                         # step start); next_batch() then only issues the copy to the GPU. Same batches either way.
+                        # (mixture: the loader's own runtime.prefetch builds ahead inside next(); this key is unused)
 
 model:                  # fields of models.config.ModelConfig, nothing else
   vocab_size: 131072

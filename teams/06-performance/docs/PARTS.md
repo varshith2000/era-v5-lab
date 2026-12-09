@@ -23,7 +23,7 @@ Bottlenecks below are from the v0 traces (`results/slowest5_v0.md`, A100, `base.
 
 | Part | Region (level) | Switch | Bottleneck |
 |---|---|---|---|
-| Batch sampling + host-to-device copy | `data` (1); `data:prefetch` (3) | `data.prefetch` | CPU, copy overlap |
+| Batch fetch: sampled windows (`data`), or the production `MixtureLoader.next()` (`data.source=mixture`, packed #890 rows, document mask on) | `data` (1); `data:prefetch` (3) | `data.source`, `data.prefetch` | CPU, copy overlap |
 | KE2 / KE v1 code + projection | `embed.ke` (3), in `embed` (2) | `model.embedding`, `model.ke_mode` | memory |
 | LayerNorm / RMSNorm x 2 per block (RMSNorm: LN2 adds `p + a` itself) | `blockN.ln1`, `blockN.ln2` (3) | `model.norm`, `model.ln_impl` | memory |
 | QKV matmul (+ RoPE) | `blockN.attn.qkv` (3) | `model.position`, `model.rope_impl` | compute |

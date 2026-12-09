@@ -4,6 +4,7 @@
     python -m perfkit.bench --level 3 --modes clean,layer,trace,checkpoint
     python -m perfkit.bench --level 3 --against results/runs/<first>.json     # 5% check against an earlier run
     python -m perfkit.bench --level 3 --repeat 2                              # two runs, each in a new process
+    python -m perfkit.bench data.source=mixture data.mixture_config=mix.yaml  # time MixtureLoader.next() in the step
     torchrun --nproc_per_node 2 -m perfkit.bench --modes comm model.ffn=moe   # MoE all-to-all, 2+ GPUs
 
 --modes, --level, --steps, --warmup, --peak-tflops are shortcuts for bench.<key>; any key of configs/base.yaml
@@ -91,6 +92,23 @@ class Setup:
     def autocast(self):
         amp = AMP[self.dtype]
         return torch.autocast(self.device.type, dtype=amp) if amp is not None else nullcontext()
+
+    def loss_mask(self):
+        """Context wrapping forward and backward: a packed-row loader (data.source=mixture) makes each position
+        attend only within its document; plain sources (sampled windows, no mask) have none."""
+        fn = getattr(self.loader, "loss_mask", None)
+        return fn() if callable(fn) else nullcontext()
+
+    def scored_tokens(self) -> int:
+        """Scored (unmasked) target positions of the last batch; every position when the loader reports no mask."""
+        n = getattr(self.loader, "last_scored_tokens", None)
+        return self.loader.B * self.loader.T if n is None else int(n)
+
+    def close(self):
+        """Release resources owned by loaders that keep background workers."""
+        close = getattr(self.loader, "close", None)
+        if callable(close):
+            close()
 
 
 def pick_device(name: str) -> torch.device:
@@ -183,12 +201,22 @@ def build(cfg: dict, device: torch.device) -> Setup:
     mcfg = model_config(cfg)
     run, data = cfg["run"], cfg["data"]
     notes = []
-    run["batch_size"] = resolve_batch(run["batch_size"])
     seed_everything(run["seed"])
     dtype = choose_dtype(run["dtype"], device, notes)
-    loader = Loader(data["source"], run["batch_size"], mcfg.block_size, device, data_dir=data["dir"],
-                    vocab_size=mcfg.vocab_size, seed=run["seed"], tokenizer_path=data["tokenizer_path"],
-                    prefetch=data["prefetch"])
+    if data["source"] == "mixture":
+        # the production loader in the timed step: MixtureLoader.next(), packed #890 rows, padding included.
+        # run.batch_size is unused: the mixture stages give the shape (rows x seq_len).
+        from dataio.mixture.bench_adapter import MixtureBenchLoader
+        loader = MixtureBenchLoader(data["mixture_config"], mcfg.block_size, device,
+                                    vocab_size=mcfg.vocab_size, tokenizer_path=data["tokenizer_path"])
+        notes.append(f"data.source=mixture: the data region times MixtureLoader.next() "
+                     f"({loader.B} rows x {loader.T} from the mixture stages, run.batch_size is unused)")
+        run["batch_size"] = loader.B               # everything downstream (a2a_plan, metadata) uses the real shape
+    else:
+        run["batch_size"] = resolve_batch(run["batch_size"])
+        loader = Loader(data["source"], run["batch_size"], mcfg.block_size, device, data_dir=data["dir"],
+                        vocab_size=mcfg.vocab_size, seed=run["seed"], tokenizer_path=data["tokenizer_path"],
+                        prefetch=data["prefetch"])
     schedule = cfg["optim"]["schedule"]
     if schedule != "constant":
         notes.append(f"optim.schedule={schedule} is ignored: bench times every step at the base learning rate")
@@ -213,17 +241,20 @@ def build(cfg: dict, device: torch.device) -> Setup:
 def train_step(s: Setup):
     """One training step. Returns (host ms of the data fetch, loss tensor). Nothing here waits for the GPU; the step
     itself may (the fp16 GradScaler, the MoE loop dispatch).
-    With data.prefetch the next batch is prepared after backward is queued; its host time is in the data ms."""
+    With data.prefetch the next batch is prepared after backward is queued; its host time is in the data ms.
+    With data.source=mixture the fetch is MixtureLoader.next() (which builds the next batch ahead in a thread
+    itself), and forward and backward run under the batch's document mask (s.loss_mask())."""
     t0 = time.perf_counter()
     with region("data", 1):
         x, y = s.loader.next_batch()
     data_ms = (time.perf_counter() - t0) * 1e3
-    with region("fwd", 1), phase("fwd"), s.autocast():
-        loss = s.model(x, y)[1]          # a memory-bounded ce_impl returns logits=None: use only [1]
-    with region("bwd", 1), phase("bwd"):
-        point("__bwd_start__")
-        (s.scaler.scale(loss) if s.scaler is not None else loss).backward()
-        point("__bwd_end__")
+    with s.loss_mask():
+        with region("fwd", 1), phase("fwd"), s.autocast():
+            loss = s.model(x, y)[1]          # a memory-bounded ce_impl returns logits=None: use only [1]
+        with region("bwd", 1), phase("bwd"):
+            point("__bwd_start__")
+            (s.scaler.scale(loss) if s.scaler is not None else loss).backward()
+            point("__bwd_end__")
     if s.loader.prefetch_enabled:
         t0 = time.perf_counter()
         with phase("data"), region("prefetch", 3):
@@ -252,7 +283,7 @@ def reversible_check(s: Setup) -> float:
     x, _ = s.loader.next_batch()
     s.core.eval()                         # do not count these tokens for the MoE bias update
     try:
-        with torch.no_grad(), s.autocast():
+        with torch.no_grad(), s.loss_mask(), s.autocast():
             emb = s.core.embed(x)
             return reconstruction_error(emb, s.core.blocks)
     finally:
@@ -263,9 +294,11 @@ def reversible_check(s: Setup) -> float:
 
 def run_clean(s: Setup, n: int):
     """clean mode: n steps, one timer pair each (CUDA events on a GPU).
-    Returns (clean section, last loss, peak memory)."""
+    Returns (clean section, last loss, peak memory). The clean section also holds the per-step scored target
+    positions (and their byte lengths when the loader reports them): with data.source=mixture only part of
+    the positions is scored, and compute_metrics must not count the padding."""
     st = T.StepTimer(s.device, expected_steps=n)
-    data, loss = [], None
+    data, scored, scored_bytes = [], [], []
     if s.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(s.device)
     for step in range(n):
@@ -275,12 +308,19 @@ def run_clean(s: Setup, n: int):
         d, loss = train_step(s)
         pair = st.stop()
         data.append(d)
+        scored.append(s.scored_tokens())
+        b = getattr(s.loader, "last_scored_bytes", None)
+        if b is not None:
+            scored_bytes.append(b)
         if s.step_timing_callback is not None:
             s.step_timing_callback(step + 1, d, st.kind, pair)
     times = st.times_ms()
     clean = {"step_ms": T.stats(times), "data_ms": T.stats(data),
+             "scored_tokens_per_step": T.stats(scored),
              "raw_step_ms": [round(t, 4) for t in times],
              "events_created_during_steps": st.events_created_during_steps}
+    if scored_bytes:
+        clean["scored_bytes_per_step"] = T.stats(scored_bytes)
     return clean, loss, M.memory(s.device)
 
 
@@ -612,15 +652,21 @@ def compute_metrics(s: Setup, step_ms: float, peak, peak_reason: str | None = No
                     scored_bytes_per_step: float | None = None) -> dict:
     """Tokens/s from the clean step time; MFU and HFU from perfkit.metrics (method: docs/METRICS.md).
 
-    Also records positions_per_s / scored_tokens_per_s / bytes_per_s. ``tokens_per_s`` stays
-    positions-based (batch x sequence) so Gate-4 and G8 comparisons keep working. With no mask,
-    scored tokens default to positions. Bytes default to mean token length x scored tokens when
+    MFU, HFU and model_tflops_per_s count **scored** target positions, so the padding of a packed batch
+    (data.source=mixture) does not inflate them; the optimizer's FLOPs are spread over the scored tokens
+    too. ``tokens_per_s`` stays positions-based (batch x sequence) so Gate-4 and G8 comparisons keep
+    working, and ``positions_mfu`` / ``positions_hfu`` / ``positions_model_tflops_per_s`` keep the
+    positions-based values: the before/after pair of one run, same shape. With no mask
+    (fineweb10b / synthetic) scored equals positions and every number is what it was before.
+
+    Also records positions_per_s / scored_tokens_per_s / bytes_per_s. ``scored_tokens_per_step``
+    defaults to positions. Bytes default to mean token length x scored tokens when
     ``loader.token_bytes`` exists; pass ``scored_bytes_per_step`` for an exact batch sum.
     """
     tokens = s.loader.B * s.loader.T
-    f = M.flops_per_token(s.core, s.loader.T, s.opt.flops(), tokens)
-    tps = tokens / (step_ms / 1e3)
-    scored = tokens if scored_tokens_per_step is None else scored_tokens_per_step
+    scored = float(tokens if scored_tokens_per_step is None else scored_tokens_per_step)
+    sec = step_ms / 1e3
+    tps, scored_tps = tokens / sec, scored / sec
     if scored_bytes_per_step is None:
         tb = getattr(s.loader, "token_bytes", None)
         if callable(tb):
@@ -628,12 +674,21 @@ def compute_metrics(s: Setup, step_ms: float, peak, peak_reason: str | None = No
             _, lens = tb(max_pos)
             scored_bytes_per_step = float(lens.float().mean()) * scored
         else:
-            scored_bytes_per_step = float(scored)   # 1 byte/token when no length table (unit tests)
+            scored_bytes_per_step = scored            # 1 byte/token when no length table (unit tests)
     rates = throughput_rates(step_ms, positions_per_step=tokens, scored_tokens_per_step=scored,
                              scored_bytes_per_step=scored_bytes_per_step)
-    return {"tokens_per_step": tokens, "tokens_per_s": tps, **rates, **f, "peak_tflops": peak,
-            "mfu_method": M.DEFAULT_METHOD, "mfu_scope": "selected_gpu",   # local tokens/s over this GPU's peak
-            **M.mfu(f, tps, peak, peak_reason)}
+    f = M.flops_per_token(s.core, s.loader.T, s.opt.flops(), scored)    # optimizer FLOPs per scored token
+    m = M.mfu(f, scored_tps, peak, peak_reason)
+    if scored == tokens:                             # no mask: the positions-based values are the same numbers
+        pos = {k: m[k] for k in ("model_tflops_per_s", "mfu", "hfu")}
+    else:
+        f_pos = M.flops_per_token(s.core, s.loader.T, s.opt.flops(), tokens)
+        pos = M.mfu(f_pos, tps, peak, peak_reason)
+    return {"tokens_per_step": tokens, "tokens_per_s": tps, "scored_tokens_per_step": scored,
+            "scored_fraction": scored / tokens, **rates, **f, "peak_tflops": peak,
+            "mfu_method": M.DEFAULT_METHOD, "mfu_scope": "selected_gpu", "mfu_token_basis": "scored",
+            **m, "positions_model_tflops_per_s": pos["model_tflops_per_s"],
+            "positions_mfu": pos["mfu"], "positions_hfu": pos["hfu"]}
 
 
 # ------------------------------------------------------------------------------ output
@@ -647,13 +702,16 @@ def summary(run: dict, gate_level: int) -> str:
     """The console summary printed after a run."""
     m, c, me = run["metrics"], run["clean"], run["meta"]
     st = c["step_ms"]
+    scored = (f"   scored {m['scored_tokens_per_s']:,.0f} tok/s ({100 * m['scored_fraction']:.1f}% of positions)"
+              if m.get("scored_fraction", 1.0) < 1.0 else "")
     lines = [
         "",
         f"{me['gpu']} | {me['dtype']} | B={me['batch_size']} T={me['seq_len']} V={me['vocab_size']} | "
         f"commit {str(me['commit'])[:10]}{' (DIRTY)' if me.get('dirty') else ''} | tag {me['tag']}",
         f"step  median {_f(st['median'])} ms  p10 {_f(st['p10'])}  p90 {_f(st['p90'])}  spread {_f(st['spread_pct'], 1)}%"
         f"   data {_f(c['data_ms']['median'], 3)} ms",
-        f"      {m['tokens_per_s']:,.0f} tokens/s   MFU {_f(100 * m['mfu'], 1) + '%' if m['mfu'] else 'n/a'}"
+        f"      {m['tokens_per_s']:,.0f} tokens/s{scored}   "
+        f"MFU {_f(100 * m['mfu'], 1) + '%' if m['mfu'] else 'n/a'}"
         f"   HFU {_f(100 * m['hfu'], 1) + '%' if m['hfu'] else 'n/a'}"
         + (f"   peak mem {run['memory']['peak_allocated_gb']:.2f} GB" if run.get("memory") else ""),
     ]
@@ -989,6 +1047,7 @@ def run_once(a, overrides):
         print(f"[bench] out of GPU memory. The fp32 logits alone are {Bn * Tn * V * 4 / 2**30:.1f} GB "
               f"(B={Bn} x T={Tn} x V={V} x 4 bytes), twice that with their gradient.\n"
               f"[bench] try model.ce_impl=chunked, or run.batch_size={max(1, Bn // 2)}")
+        s.close()
         return 3, None
 
     peak, _ = M.peak_tflops(meta["gpu"], s.dtype)
@@ -996,7 +1055,11 @@ def run_once(a, overrides):
     peak_reason = M.peak_unavailable_reason(meta["gpu"], s.dtype, peak)
     if peak_reason == "invalid_peak_tflops":
         peak = None
-    run["metrics"] = compute_metrics(s, run["clean"]["step_ms"]["median"], peak, peak_reason)
+    scored_clean = run["clean"].get("scored_tokens_per_step") or {}
+    bytes_clean = run["clean"].get("scored_bytes_per_step") or {}
+    run["metrics"] = compute_metrics(s, run["clean"]["step_ms"]["median"], peak, peak_reason,
+                                     scored_tokens_per_step=scored_clean.get("mean"),
+                                     scored_bytes_per_step=bytes_clean.get("mean"))
     if peak_reason and device.type == "cuda":
         warns.append(f"MFU/HFU unavailable for {meta['gpu']} / {s.dtype} ({peak_reason}); "
                      "set bench.peak_tflops to provide a positive peak")
@@ -1044,6 +1107,7 @@ def run_once(a, overrides):
                   f"of only {b['steps']} calls, too few for a stable comparison of very small parts")
         if not ok:
             code = code or 2
+    s.close()
     return code, path
 
 
